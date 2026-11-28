@@ -27,10 +27,12 @@ import org.springframework.data.mongodb.core.query.Query;
 import com.jobtracker.dto.application.ApplicationRequest;
 import com.jobtracker.dto.application.ApplicationResponse;
 import com.jobtracker.dto.application.MoveApplicationRequest;
+import com.jobtracker.dto.application.StatusChangeResponse;
 import com.jobtracker.exception.ResourceNotFoundException;
 import com.jobtracker.model.Application;
 import com.jobtracker.model.Column;
 import com.jobtracker.model.Priority;
+import com.jobtracker.model.StatusChange;
 import com.jobtracker.repository.ApplicationRepository;
 import com.jobtracker.repository.ColumnRepository;
 
@@ -227,9 +229,12 @@ class ApplicationServiceTest {
         assertThat(captor.getValue().getOrder()).isEqualTo(5);
 
         // No sibling renumbering: exactly one application lookup, one
-        // column ownership check, and one save — nothing else touched.
+        // ownership check on the destination column, one lookup of the old
+        // column (only to name the backfilled history entry of a card that
+        // has no recorded history), and one save — nothing else touched.
         verify(applicationRepository, times(1)).findByIdAndUserId("app-1", "user-1");
         verify(columnRepository, times(1)).findByIdAndUserId("col-2", "user-1");
+        verify(columnRepository, times(1)).findByIdAndUserId("col-1", "user-1");
         verifyNoMoreInteractions(applicationRepository, columnRepository);
     }
 
@@ -301,5 +306,257 @@ class ApplicationServiceTest {
                 applicationService.listApplications("user-1", null, Priority.HIGH, LocalDate.of(2026, 1, 1), LocalDate.of(2026, 12, 31));
 
         assertThat(responses).isEmpty();
+    }
+
+    // --- status history (PRD criteria 1-6, 9) ---
+
+    private static final Instant CREATED = Instant.parse("2026-11-01T10:00:00.000Z");
+    private static final Instant MOVED = Instant.parse("2026-11-05T12:30:00.000Z");
+
+    private static Column column(String id, String name) {
+        return Column.builder().id(id).userId("user-1").name(name).order(0).build();
+    }
+
+    private static StatusChange entry(String columnId, String columnName, Instant changedAt, boolean backfilled) {
+        return new StatusChange(columnId, columnName, changedAt, backfilled);
+    }
+
+    private static StatusChangeResponse responseEntry(String columnId, String columnName, Instant changedAt, boolean backfilled) {
+        return new StatusChangeResponse(columnId, columnName, changedAt, backfilled);
+    }
+
+    private Application savedCard(Application application) {
+        when(applicationRepository.save(any(Application.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        return application;
+    }
+
+    private Application savedByRepository() {
+        ArgumentCaptor<Application> captor = ArgumentCaptor.forClass(Application.class);
+        verify(applicationRepository).save(captor.capture());
+        return captor.getValue();
+    }
+
+    // Criterion 1
+    @Test
+    void createApplication_recordsOneStartingEntryWithColumnNameAndCreationTimestamp() {
+        when(columnRepository.findByIdAndUserId("col-1", "user-1")).thenReturn(Optional.of(column("col-1", "Wishlist")));
+        when(applicationRepository.findFirstByUserIdAndColumnIdOrderByOrderDesc("user-1", "col-1"))
+                .thenReturn(Optional.empty());
+        when(applicationRepository.save(any(Application.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        ApplicationResponse response = applicationService.createApplication("user-1", sampleRequest("col-1"));
+
+        Application saved = savedByRepository();
+        assertThat(saved.getStatusHistory()).hasSize(1);
+        StatusChange first = saved.getStatusHistory().get(0);
+        assertThat(first.columnId()).isEqualTo("col-1");
+        assertThat(first.columnName()).isEqualTo("Wishlist");
+        assertThat(first.backfilled()).isFalse();
+        assertThat(first.changedAt()).isEqualTo(saved.getCreatedAt());
+        // Mongo keeps milliseconds only, so the create response must not show more.
+        assertThat(first.changedAt().getNano() % 1_000_000).isZero();
+        assertThat(response.statusHistory())
+                .containsExactly(responseEntry("col-1", "Wishlist", saved.getCreatedAt(), false));
+    }
+
+    // Criterion 2
+    @Test
+    void moveApplication_toDifferentColumn_appendsOneEntryWithNewColumnNameAndSavesOnce() {
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").order(0).createdAt(CREATED)
+                .statusHistory(List.of(entry("col-1", "Wishlist", CREATED, false)))
+                .build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+        when(columnRepository.findByIdAndUserId("col-2", "user-1")).thenReturn(Optional.of(column("col-2", "Interview")));
+
+        Instant before = Instant.now();
+        ApplicationResponse response =
+                applicationService.moveApplication("user-1", "app-1", new MoveApplicationRequest("col-2", 4));
+        Instant after = Instant.now();
+
+        Application saved = savedByRepository();
+        assertThat(saved.getStatusHistory()).hasSize(2);
+        assertThat(saved.getStatusHistory().get(0)).isEqualTo(entry("col-1", "Wishlist", CREATED, false));
+        StatusChange appended = saved.getStatusHistory().get(1);
+        assertThat(appended.columnId()).isEqualTo("col-2");
+        assertThat(appended.columnName()).isEqualTo("Interview");
+        assertThat(appended.backfilled()).isFalse();
+        assertThat(appended.changedAt()).isBetween(before.minusMillis(1), after);
+        assertThat(appended.changedAt().getNano() % 1_000_000).isZero();
+        // D5: the move returns the updated card including its history.
+        assertThat(response.columnId()).isEqualTo("col-2");
+        assertThat(response.order()).isEqualTo(4);
+        assertThat(response.statusHistory()).extracting(StatusChangeResponse::columnName)
+                .containsExactly("Wishlist", "Interview");
+        // Stored history was enough, so the old column is never looked up.
+        verify(columnRepository, never()).findByIdAndUserId(eq("col-1"), any());
+    }
+
+    // Criterion 3
+    @Test
+    void moveApplication_withinSameColumn_appendsNoEntryButUpdatesOrder() {
+        List<StatusChange> history = List.of(entry("col-1", "Wishlist", CREATED, false));
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").order(0).createdAt(CREATED)
+                .statusHistory(history).build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+        when(columnRepository.findByIdAndUserId("col-1", "user-1")).thenReturn(Optional.of(column("col-1", "Wishlist")));
+
+        ApplicationResponse response =
+                applicationService.moveApplication("user-1", "app-1", new MoveApplicationRequest("col-1", 3));
+
+        Application saved = savedByRepository();
+        assertThat(saved.getStatusHistory()).isEqualTo(history);
+        assertThat(saved.getOrder()).isEqualTo(3);
+        assertThat(response.statusHistory()).containsExactly(responseEntry("col-1", "Wishlist", CREATED, false));
+    }
+
+    // Criteria 3 + 6: a sibling reorder must not persist the computed backfill
+    @Test
+    void moveApplication_withinSameColumn_ofOldCard_doesNotPersistBackfillButRespondsWithIt() {
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").order(0).createdAt(CREATED).build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+        when(columnRepository.findByIdAndUserId("col-1", "user-1")).thenReturn(Optional.of(column("col-1", "Applied")));
+
+        ApplicationResponse response =
+                applicationService.moveApplication("user-1", "app-1", new MoveApplicationRequest("col-1", 2));
+
+        assertThat(savedByRepository().getStatusHistory()).isNull();
+        assertThat(response.statusHistory()).containsExactly(responseEntry("col-1", "Applied", CREATED, true));
+        // Same column: the destination lookup already gave the name, no second query.
+        verify(columnRepository, times(1)).findByIdAndUserId("col-1", "user-1");
+    }
+
+    // Criterion 6: first cross-column move of an old card persists backfill + new entry in one save
+    @Test
+    void moveApplication_firstCrossColumnMoveOfOldCard_savesBackfillEntryThenNewEntry() {
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").order(0).createdAt(CREATED)
+                .statusHistory(List.of()).build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+        when(columnRepository.findByIdAndUserId("col-2", "user-1")).thenReturn(Optional.of(column("col-2", "Interview")));
+        when(columnRepository.findByIdAndUserId("col-1", "user-1")).thenReturn(Optional.of(column("col-1", "Applied")));
+
+        ApplicationResponse response =
+                applicationService.moveApplication("user-1", "app-1", new MoveApplicationRequest("col-2", 0));
+
+        Application saved = savedByRepository();
+        assertThat(saved.getStatusHistory()).hasSize(2);
+        assertThat(saved.getStatusHistory().get(0)).isEqualTo(entry("col-1", "Applied", CREATED, true));
+        assertThat(saved.getStatusHistory().get(1).columnId()).isEqualTo("col-2");
+        assertThat(saved.getStatusHistory().get(1).backfilled()).isFalse();
+        assertThat(response.statusHistory()).extracting(StatusChangeResponse::backfilled).containsExactly(true, false);
+    }
+
+    // Criterion 4
+    @Test
+    void updateApplication_appendsNoEntryAndLeavesStoredHistoryUntouched() {
+        List<StatusChange> history = List.of(
+                entry("col-1", "Wishlist", CREATED, false),
+                entry("col-2", "Interview", MOVED, false));
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-2").order(0).createdAt(CREATED)
+                .statusHistory(history).build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+
+        ApplicationResponse response =
+                applicationService.updateApplication("user-1", "app-1", sampleRequest("col-3"));
+
+        assertThat(savedByRepository().getStatusHistory()).isEqualTo(history);
+        assertThat(response.statusHistory()).hasSize(2);
+    }
+
+    // Criteria 4 + 6: an edit must not turn the computed backfill into stored data
+    @Test
+    void updateApplication_ofOldCard_keepsStoredHistoryNullButRespondsWithBackfill() {
+        Application existing = savedCard(Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").order(0).createdAt(CREATED).build());
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+        when(columnRepository.findByIdAndUserId("col-1", "user-1")).thenReturn(Optional.of(column("col-1", "Applied")));
+
+        ApplicationResponse response =
+                applicationService.updateApplication("user-1", "app-1", sampleRequest("col-1"));
+
+        assertThat(savedByRepository().getStatusHistory()).isNull();
+        assertThat(response.statusHistory()).containsExactly(responseEntry("col-1", "Applied", CREATED, true));
+    }
+
+    // Criterion 5
+    @Test
+    void listApplications_afterColumnRename_keepsSnapshottedColumnNamesInStoredEntries() {
+        Application moved = Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").createdAt(CREATED)
+                .statusHistory(List.of(
+                        entry("col-gone", "Wishlist", CREATED, false),
+                        entry("col-1", "Applied", MOVED, false)))
+                .build();
+        when(mongoTemplate.find(any(Query.class), eq(Application.class))).thenReturn(List.of(moved));
+        // col-1 has since been renamed and col-gone deleted.
+        when(columnRepository.findByUserIdOrderByOrderAsc("user-1"))
+                .thenReturn(List.of(column("col-1", "Screening")));
+
+        List<ApplicationResponse> responses = applicationService.listApplications("user-1", null, null, null, null);
+
+        assertThat(responses.get(0).statusHistory()).extracting(StatusChangeResponse::columnName)
+                .containsExactly("Wishlist", "Applied");
+    }
+
+    // Criterion 6
+    @Test
+    void listApplications_oldCards_getOneBackfilledEntryEachFromOneColumnQueryAndNothingIsSaved() {
+        Application inKnownColumn = Application.builder()
+                .id("app-1").userId("user-1").columnId("col-1").createdAt(CREATED).build();
+        Application inEmptyHistoryColumn = Application.builder()
+                .id("app-2").userId("user-1").columnId("col-1").createdAt(MOVED).statusHistory(List.of()).build();
+        Application orphaned = Application.builder()
+                .id("app-3").userId("user-1").columnId("col-deleted").createdAt(CREATED).build();
+        when(mongoTemplate.find(any(Query.class), eq(Application.class)))
+                .thenReturn(List.of(inKnownColumn, inEmptyHistoryColumn, orphaned));
+        when(columnRepository.findByUserIdOrderByOrderAsc("user-1")).thenReturn(List.of(column("col-1", "Applied")));
+
+        List<ApplicationResponse> responses = applicationService.listApplications("user-1", null, null, null, null);
+
+        assertThat(responses.get(0).statusHistory())
+                .containsExactly(responseEntry("col-1", "Applied", CREATED, true));
+        assertThat(responses.get(1).statusHistory())
+                .containsExactly(responseEntry("col-1", "Applied", MOVED, true));
+        // Orphaned card: the column is gone, so the name is null (the UI shows "Deleted column").
+        assertThat(responses.get(2).statusHistory())
+                .containsExactly(responseEntry("col-deleted", null, CREATED, true));
+        verify(columnRepository, times(1)).findByUserIdOrderByOrderAsc("user-1");
+        verify(columnRepository, never()).findByIdAndUserId(any(), any());
+        verify(applicationRepository, never()).save(any(Application.class));
+    }
+
+    // Criterion 9
+    @Test
+    void anotherUsersCard_isNotFoundForMoveUpdateAndDelete_andNothingIsWritten() {
+        when(applicationRepository.findByIdAndUserId("app-1", "user-2")).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() ->
+                applicationService.moveApplication("user-2", "app-1", new MoveApplicationRequest("col-2", 0)))
+                .isInstanceOf(ResourceNotFoundException.class);
+        assertThatThrownBy(() -> applicationService.updateApplication("user-2", "app-1", sampleRequest("col-1")))
+                .isInstanceOf(ResourceNotFoundException.class);
+        assertThatThrownBy(() -> applicationService.deleteApplication("user-2", "app-1"))
+                .isInstanceOf(ResourceNotFoundException.class);
+
+        verify(applicationRepository, never()).save(any(Application.class));
+        verify(applicationRepository, never()).delete(any(Application.class));
+    }
+
+    // Criterion 9: history is embedded, so deleting the document deletes it
+    @Test
+    void deleteApplication_removesCardWithItsEmbeddedHistoryInOneDelete() {
+        Application existing = Application.builder()
+                .id("app-1").userId("user-1")
+                .statusHistory(List.of(entry("col-1", "Wishlist", CREATED, false))).build();
+        when(applicationRepository.findByIdAndUserId("app-1", "user-1")).thenReturn(Optional.of(existing));
+
+        applicationService.deleteApplication("user-1", "app-1");
+
+        verify(applicationRepository).delete(existing);
+        verifyNoMoreInteractions(applicationRepository, columnRepository, mongoTemplate);
     }
 }

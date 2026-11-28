@@ -2,6 +2,7 @@ package com.jobtracker.model;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 
 import org.springframework.data.annotation.Id;
 import org.springframework.data.mongodb.core.mapping.Document;
@@ -60,4 +61,10 @@ public class Application {
     private Instant createdAt;
 
     private Instant updatedAt;
+
+    /**
+     * Column changes, oldest first. {@code null} (or empty) on cards created
+     * before history existed; readers must treat both as "no recorded history".
+     */
+    private List<StatusChange> statusHistory;
 }

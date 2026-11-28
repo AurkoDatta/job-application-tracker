@@ -2,6 +2,7 @@ package com.jobtracker.dto.application;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.util.List;
 
 import com.jobtracker.model.Priority;
 
@@ -23,6 +24,7 @@ import com.jobtracker.model.Priority;
  * @param order        the card's display position within {@code columnId}
  * @param createdAt    when the card was created
  * @param updatedAt    when the card was last updated
+ * @param statusHistory column changes, oldest first; never null or empty
  */
 public record ApplicationResponse(
         String id,
@@ -39,6 +41,7 @@ public record ApplicationResponse(
         String notes,
         int order,
         Instant createdAt,
-        Instant updatedAt
+        Instant updatedAt,
+        List<StatusChangeResponse> statusHistory
 ) {
 }
