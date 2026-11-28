@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { validateRequired, validateUrlHint } from '../../utils/validators'
 import ConfirmDialog from './ConfirmDialog'
 import ErrorBanner from '../common/ErrorBanner'
+import StatusTimeline from './StatusTimeline'
 
 /** Default form values for a brand-new (create-mode) application. */
 const EMPTY_FORM = {
@@ -345,6 +346,8 @@ function ApplicationModal({ isOpen, mode, application, columnId, onClose, onCrea
               className="w-full rounded border border-slate/40 bg-paper px-3 py-2 font-sans text-sm text-ink focus:border-stamp focus:outline-none"
             />
           </div>
+
+          {mode === 'edit' && <StatusTimeline history={application?.statusHistory} />}
 
           {formError && <ErrorBanner message={formError} />}
 
