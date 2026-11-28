@@ -88,15 +88,14 @@ public class ApplicationController {
         return ResponseEntity.ok(applicationService.updateApplication(currentUserId(principal), id, request));
     }
 
-    /** Moves an application owned by the current user to a new column/position (drag-and-drop). */
+    /** Moves an application owned by the current user to a new column/position (drag-and-drop); returns the updated card. */
     @PatchMapping("/{id}/move")
-    public ResponseEntity<Void> moveApplication(
+    public ResponseEntity<ApplicationResponse> moveApplication(
             @AuthenticationPrincipal CustomUserDetails principal,
             @PathVariable String id,
             @Valid @RequestBody MoveApplicationRequest request
     ) {
-        applicationService.moveApplication(currentUserId(principal), id, request);
-        return ResponseEntity.ok().build();
+        return ResponseEntity.ok(applicationService.moveApplication(currentUserId(principal), id, request));
     }
 
     /** Deletes an application owned by the current user. */

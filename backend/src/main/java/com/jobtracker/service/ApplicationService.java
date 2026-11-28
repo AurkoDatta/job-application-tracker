@@ -2,8 +2,12 @@ package com.jobtracker.service;
 
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import org.springframework.data.domain.Sort;
 import org.springframework.data.mongodb.core.MongoTemplate;
@@ -14,9 +18,12 @@ import org.springframework.stereotype.Service;
 import com.jobtracker.dto.application.ApplicationRequest;
 import com.jobtracker.dto.application.ApplicationResponse;
 import com.jobtracker.dto.application.MoveApplicationRequest;
+import com.jobtracker.dto.application.StatusChangeResponse;
 import com.jobtracker.exception.ResourceNotFoundException;
 import com.jobtracker.model.Application;
+import com.jobtracker.model.Column;
 import com.jobtracker.model.Priority;
+import com.jobtracker.model.StatusChange;
 import com.jobtracker.repository.ApplicationRepository;
 import com.jobtracker.repository.ColumnRepository;
 
@@ -96,9 +103,14 @@ public class ApplicationService {
         Query query = Query.query(criteria)
                 .with(Sort.by(Sort.Order.asc("columnId"), Sort.Order.asc("order")));
 
+        // One query for all column names (used only to name backfilled
+        // entries of old cards), never one per card.
+        Map<String, String> columnNames = columnRepository.findByUserIdOrderByOrderAsc(userId).stream()
+                .collect(Collectors.toMap(Column::getId, Column::getName));
+
         return mongoTemplate.find(query, Application.class)
                 .stream()
-                .map(this::toResponse)
+                .map(application -> toResponse(application, columnNames.get(application.getColumnId())))
                 .toList();
     }
 
@@ -115,7 +127,7 @@ public class ApplicationService {
         // Verify the destination column exists and belongs to this user
         // before ever touching the applications collection — a card can
         // never be created into a nonexistent or someone else's column.
-        assertColumnOwnedByUser(userId, request.columnId());
+        Column column = assertColumnOwnedByUser(userId, request.columnId());
 
         // Append-at-end within the destination column: one more than the
         // highest existing order there, or 0 if it's the first card —
@@ -125,7 +137,7 @@ public class ApplicationService {
                 .map(a -> a.getOrder() + 1)
                 .orElse(0);
 
-        Instant now = Instant.now();
+        Instant now = now();
         Application application = Application.builder()
                 .userId(userId)
                 .columnId(request.columnId())
@@ -141,11 +153,12 @@ public class ApplicationService {
                 .order(order)
                 .createdAt(now)
                 .updatedAt(now)
+                .statusHistory(List.of(new StatusChange(column.getId(), column.getName(), now, false)))
                 .build();
 
         Application saved = applicationRepository.save(application);
         log.info("Application created: id={}, company={}, columnId={}", saved.getId(), saved.getCompany(), saved.getColumnId());
-        return toResponse(saved);
+        return toResponse(saved, column.getName());
     }
 
     /**
@@ -176,11 +189,12 @@ public class ApplicationService {
         application.setFollowUpDate(request.followUpDate());
         application.setPriority(request.priority());
         application.setNotes(request.notes());
-        application.setUpdatedAt(Instant.now());
+        application.setUpdatedAt(now());
 
+        // statusHistory is deliberately left as loaded: an edit never adds an entry.
         Application saved = applicationRepository.save(application);
         log.info("Application updated: id={}", saved.getId());
-        return toResponse(saved);
+        return toResponse(saved, currentColumnName(userId, saved.getColumnId()));
     }
 
     /**
@@ -194,18 +208,33 @@ public class ApplicationService {
      * @param userId        the owning user's id, used to enforce ownership
      * @param applicationId the application to move
      * @param request       the destination column and order
+     * @return the moved application, including its status history
      * @throws ResourceNotFoundException if the application doesn't exist/isn't owned, or the destination column doesn't exist/isn't owned
      */
-    public void moveApplication(String userId, String applicationId, MoveApplicationRequest request) {
+    public ApplicationResponse moveApplication(String userId, String applicationId, MoveApplicationRequest request) {
         Application application = findOwnedApplication(userId, applicationId);
         // Can't move into someone else's column or a nonexistent one.
-        assertColumnOwnedByUser(userId, request.columnId());
+        Column destination = assertColumnOwnedByUser(userId, request.columnId());
+
+        // The frontend sends a move for every card whose position changed,
+        // so history grows only when the column itself differs. Compare
+        // before the setter below overwrites the persisted columnId.
+        boolean changedColumn = !request.columnId().equals(application.getColumnId());
+        if (changedColumn) {
+            // Evaluated before the setters so the backfill names the old column.
+            List<StatusChange> base = storedHistoryOrBackfill(userId, application);
+            Instant now = now();
+            application.setStatusHistory(Stream.concat(
+                    base.stream(),
+                    Stream.of(new StatusChange(destination.getId(), destination.getName(), now, false))).toList());
+        }
 
         application.setColumnId(request.columnId());
         application.setOrder(request.order());
-        application.setUpdatedAt(Instant.now());
-        applicationRepository.save(application);
+        application.setUpdatedAt(now());
+        Application saved = applicationRepository.save(application);
         log.info("Application moved: id={}, newColumnId={}, newOrder={}", applicationId, request.columnId(), request.order());
+        return toResponse(saved, destination.getName());
     }
 
     /**
@@ -233,12 +262,53 @@ public class ApplicationService {
     }
 
     /** Confirms a column exists and belongs to {@code userId}; 404s otherwise (never leaks existence via 403). */
-    private void assertColumnOwnedByUser(String userId, String columnId) {
-        columnRepository.findByIdAndUserId(columnId, userId)
+    private Column assertColumnOwnedByUser(String userId, String columnId) {
+        return columnRepository.findByIdAndUserId(columnId, userId)
                 .orElseThrow(() -> new ResourceNotFoundException("Column not found"));
     }
 
-    private ApplicationResponse toResponse(Application application) {
+    /** Current time at Mongo's millisecond precision, so a create response matches what a later read returns. */
+    private static Instant now() {
+        return Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    }
+
+    /** Name of the card's current column, or {@code null} if that column no longer exists. */
+    private String currentColumnName(String userId, String columnId) {
+        return columnRepository.findByIdAndUserId(columnId, userId).map(Column::getName).orElse(null);
+    }
+
+    /** The card's stored history, or, for a card created before history existed, its computed backfill entry. */
+    private List<StatusChange> storedHistoryOrBackfill(String userId, Application application) {
+        return hasHistory(application)
+                ? application.getStatusHistory()
+                : backfill(application, currentColumnName(userId, application.getColumnId()));
+    }
+
+    private static boolean hasHistory(Application application) {
+        return application.getStatusHistory() != null && !application.getStatusHistory().isEmpty();
+    }
+
+    private static List<StatusChange> backfill(Application application, String currentColumnName) {
+        return List.of(new StatusChange(application.getColumnId(), currentColumnName, application.getCreatedAt(), true));
+    }
+
+    /**
+     * History for a response: the stored list, or for an old card a single
+     * backfilled entry computed from {@code createdAt} and the current
+     * column. Computed on read and never saved here — it is persisted only
+     * as a side effect of the card's first cross-column move.
+     */
+    private static List<StatusChangeResponse> resolveHistory(Application application, String currentColumnName) {
+        List<StatusChange> history = hasHistory(application)
+                ? application.getStatusHistory()
+                : backfill(application, currentColumnName);
+        return history.stream()
+                .map(change -> new StatusChangeResponse(
+                        change.columnId(), change.columnName(), change.changedAt(), change.backfilled()))
+                .toList();
+    }
+
+    private ApplicationResponse toResponse(Application application, String currentColumnName) {
         return new ApplicationResponse(
                 application.getId(),
                 application.getUserId(),
@@ -254,7 +324,8 @@ public class ApplicationService {
                 application.getNotes(),
                 application.getOrder(),
                 application.getCreatedAt(),
-                application.getUpdatedAt()
+                application.getUpdatedAt(),
+                resolveHistory(application, currentColumnName)
         );
     }
 }
