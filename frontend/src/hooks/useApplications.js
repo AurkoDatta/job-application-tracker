@@ -157,11 +157,26 @@ export function useApplications(filters) {
     setError(null)
 
     try {
-      await Promise.all(
+      const responses = await Promise.all(
         changedApplications.map(({ id, columnId, order }) =>
           applicationService.moveApplication(id, { columnId, order }),
         ),
       )
+      // Fold only the server's `statusHistory` back in (the history is
+      // server-timestamped, so the client can't compute it). Never touch
+      // `columnId`/`order` here: a faster second drag may already have
+      // moved them optimistically. A response without a history array (an
+      // older backend answers with an empty body) leaves the card as is.
+      const historyById = new Map(
+        changedApplications.flatMap(({ id }, i) =>
+          Array.isArray(responses[i]?.statusHistory) ? [[id, responses[i].statusHistory]] : [],
+        ),
+      )
+      if (historyById.size > 0) {
+        setApplications((prev) =>
+          prev.map((app) => (historyById.has(app.id) ? { ...app, statusHistory: historyById.get(app.id) } : app)),
+        )
+      }
     } catch (err) {
       // Roll the ENTIRE board back to the pre-drag snapshot rather than
       // attempting a per-card rollback. With `Promise.all`, a failure

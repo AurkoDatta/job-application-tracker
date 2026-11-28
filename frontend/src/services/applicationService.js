@@ -26,10 +26,12 @@ export function getApplications(params = {}) {
  *   with no shifting of sibling applications; see
  *   `frontend/src/utils/dndReorder.js` for why the frontend must compute
  *   the full renumbered destination itself before calling this.
- * @returns {Promise<void>}
+ * @returns {Promise<object|string>} the moved application (`ApplicationResponse`,
+ *   including `statusHistory`); an older backend answers with an empty body,
+ *   so callers must check the shape before using it.
  */
 export function moveApplication(id, destination) {
-  return api.patch(`/applications/${id}/move`, destination).then(() => undefined)
+  return api.patch(`/applications/${id}/move`, destination).then((res) => res.data)
 }
 
 /**
